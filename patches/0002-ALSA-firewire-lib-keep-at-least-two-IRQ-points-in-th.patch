@@ -1,4 +1,8 @@
-ALSA: firewire-lib: keep at least two IRQ points in the initial IT queue
+From 3b4fed843f3866cd83c4c424f169ef3cbde43956 Mon Sep 17 00:00:00 2001
+From: tjip1234 <rafaeldiederen@gmail.com>
+Date: Mon, 21 Dec 2026 22:02:51 +0100
+Subject: [PATCH 2/7] ALSA: firewire-lib: keep at least two IRQ points in the
+ initial IT queue
 
 amdtp_domain_start() computes the queue size and the IRQ interval of the
 IRQ target separately, rounding each up:
@@ -21,11 +25,16 @@ Observed with M-Audio FireWire 410 (snd-bebob) behind a VIA VT6315: e.g.
 always failed, while 44.1/88.2/96 kHz with the same sizes worked.
 
 Make the queue hold at least two IRQ intervals.
+---
+ amdtp-stream.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
 
+diff --git a/amdtp-stream.c b/amdtp-stream.c
+index f234cf9..847809b 100644
 --- a/amdtp-stream.c
 +++ b/amdtp-stream.c
 @@ -2125,6 +2125,16 @@ int amdtp_domain_start(struct amdtp_domain *d, unsigned int tx_init_skip_cycles,
-
+ 
  	queue_size = DIV_ROUND_UP(CYCLES_PER_SECOND * events_per_buffer,
  				  amdtp_rate_table[d->irq_target->sfc]);
 +	// The IRQ target schedules hardware IRQ every idle_irq_interval packets in the initial
@@ -38,6 +47,6 @@ Make the queue hold at least two IRQ intervals.
 +
 +		queue_size = max(queue_size, 2 * irq_interval);
 +	}
-
+ 
  	list_for_each_entry(s, &d->streams, list) {
  		unsigned int idle_irq_interval = 0;

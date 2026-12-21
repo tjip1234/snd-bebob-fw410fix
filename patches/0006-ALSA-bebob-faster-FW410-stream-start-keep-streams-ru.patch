@@ -1,0 +1,187 @@
+From ad23356bb0254ca3155727bee6148b3764b54e97 Mon Sep 17 00:00:00 2001
+From: tjip1234 <rafaeldiederen@gmail.com>
+Date: Mon, 21 Dec 2026 22:03:35 +0100
+Subject: [PATCH 6/7] ALSA: bebob: faster FW410 stream start, keep streams
+ running after close
+
+Every PCM open of the FW410 cost ~1.1-1.6 s before sound: SET SIGNAL FORMAT
+was sent and followed by msleep(300) even at an unchanged rate, and the device
+itself needs ~0.4 s after the CMP connections before it sends events. Players
+such as MPD close the PCM on every pause and stop, so each resume paid all of it.
+
+- Do not re-send SET SIGNAL FORMAT when the rate is unchanged (FW410 only).
+- No 300 ms settle time after a rate change for the FW410 (none needed: 0
+  failures in ~800 starts).
+- Keep the streams running for fw410_linger_ms (default 10 min) after the last
+  substream is released; a reopen at the same rate and period size reuses them.
+  Anything else (rate, period size, stream error) stops them first as before.
+
+MPD, command to sound at the outputs: pause->resume 680 -> 46 ms, stop->play
+730 -> 65 ms (with a 20 ms ALSA buffer); a rate change still costs ~0.75 s.
+---
+ bebob/bebob.h        |  5 +++
+ bebob/bebob_stream.c | 87 +++++++++++++++++++++++++++++++++++++++-----
+ 2 files changed, 83 insertions(+), 9 deletions(-)
+
+diff --git a/bebob/bebob.h b/bebob/bebob.h
+index 4d73ecb..569db04 100644
+--- a/bebob/bebob.h
++++ b/bebob/bebob.h
+@@ -100,6 +100,11 @@ struct snd_bebob {
+ 	struct cmp_connection in_conn;
+ 	unsigned int substreams_counter;
+ 
++	// FW410: streams kept running after the last substream is released, so a reopen at the
++	// same rate and period size reuses them. Stopped by linger_work.
++	bool lingering;
++	struct delayed_work linger_work;
++
+ 	struct snd_bebob_stream_formation
+ 		tx_stream_formations[SND_BEBOB_STRM_FMT_ENTRIES];
+ 	struct snd_bebob_stream_formation
+diff --git a/bebob/bebob_stream.c b/bebob/bebob_stream.c
+index d794b47..62b2adf 100644
+--- a/bebob/bebob_stream.c
++++ b/bebob/bebob_stream.c
+@@ -9,6 +9,11 @@
+ 
+ #define READY_TIMEOUT_MS	4000
+ 
++static unsigned int fw410_linger_ms = 600000;
++module_param(fw410_linger_ms, uint, 0644);
++MODULE_PARM_DESC(fw410_linger_ms,
++		 "FireWire 410: keep streaming this long after the device is closed; 0 disables (default: 600000)");
++
+ static unsigned int fw410_dbc_grace_ms = 500;
+ module_param(fw410_dbc_grace_ms, uint, 0644);
+ MODULE_PARM_DESC(fw410_dbc_grace_ms,
+@@ -114,9 +119,10 @@ snd_bebob_stream_set_rate(struct snd_bebob *bebob, unsigned int rate)
+ 
+ 	/*
+ 	 * Some devices need a bit time for transition.
+-	 * 300msec is got by some experiments.
++	 * 300msec is got by some experiments. The FW410 needs none (no failures measured).
+ 	 */
+-	msleep(300);
++	if (bebob->spec != &maudio_fw410_spec)
++		msleep(300);
+ end:
+ 	return err;
+ }
+@@ -479,10 +485,34 @@ static void destroy_stream(struct snd_bebob *bebob, struct amdtp_stream *stream)
+ 		cmp_connection_destroy(&bebob->in_conn);
+ }
+ 
++static void stop_and_release_duplex(struct snd_bebob *bebob)
++{
++	amdtp_domain_stop(&bebob->domain);
++	break_both_connections(bebob);
++
++	cmp_connection_release(&bebob->out_conn);
++	cmp_connection_release(&bebob->in_conn);
++}
++
++static void linger_work_func(struct work_struct *work)
++{
++	struct snd_bebob *bebob = container_of(to_delayed_work(work), struct snd_bebob,
++					       linger_work);
++
++	mutex_lock(&bebob->mutex);
++	if (bebob->lingering && bebob->substreams_counter == 0) {
++		bebob->lingering = false;
++		stop_and_release_duplex(bebob);
++	}
++	mutex_unlock(&bebob->mutex);
++}
++
+ int snd_bebob_stream_init_duplex(struct snd_bebob *bebob)
+ {
+ 	int err;
+ 
++	INIT_DELAYED_WORK(&bebob->linger_work, linger_work_func);
++
+ 	err = init_stream(bebob, &bebob->tx_stream);
+ 	if (err < 0)
+ 		return err;
+@@ -545,6 +575,24 @@ int snd_bebob_stream_reserve_duplex(struct snd_bebob *bebob, unsigned int rate,
+ 		return err;
+ 	if (rate == 0)
+ 		rate = curr_rate;
++
++	if (bebob->lingering) {
++		// Not _sync: linger_work takes bebob->mutex, held by the caller. If it is already
++		// waiting for the mutex it finds lingering == false and does nothing.
++		cancel_delayed_work(&bebob->linger_work);
++		bebob->lingering = false;
++
++		if (curr_rate == rate &&
++		    frames_per_period == bebob->domain.events_per_period &&
++		    frames_per_buffer == bebob->domain.events_per_buffer &&
++		    amdtp_stream_running(&bebob->rx_stream) &&
++		    amdtp_stream_running(&bebob->tx_stream) &&
++		    !amdtp_streaming_error(&bebob->rx_stream) &&
++		    !amdtp_streaming_error(&bebob->tx_stream))
++			return 0;
++
++		stop_and_release_duplex(bebob);
++	}
+ 	if (curr_rate != rate) {
+ 		amdtp_domain_stop(&bebob->domain);
+ 		break_both_connections(bebob);
+@@ -561,7 +609,12 @@ int snd_bebob_stream_reserve_duplex(struct snd_bebob *bebob, unsigned int rate,
+ 		// (and maybe Terratec X24) don't generate sound.
+ 		//
+ 		// For firmware customized by M-Audio, refer to next NOTE.
+-		err = bebob->spec->rate->set(bebob, rate);
++		//
++		// The FW410 needs no SET SIGNAL FORMAT when the rate is unchanged.
++		if (bebob->spec == &maudio_fw410_spec && curr_rate == rate)
++			err = 0;
++		else
++			err = bebob->spec->rate->set(bebob, rate);
+ 		if (err < 0) {
+ 			dev_err(&bebob->unit->device,
+ 				"fail to set sampling rate: %d\n",
+@@ -698,13 +751,21 @@ error:
+ 
+ void snd_bebob_stream_stop_duplex(struct snd_bebob *bebob)
+ {
+-	if (bebob->substreams_counter == 0) {
+-		amdtp_domain_stop(&bebob->domain);
+-		break_both_connections(bebob);
+-
+-		cmp_connection_release(&bebob->out_conn);
+-		cmp_connection_release(&bebob->in_conn);
++	if (bebob->substreams_counter > 0)
++		return;
++
++	if (bebob->spec == &maudio_fw410_spec && fw410_linger_ms > 0 &&
++	    amdtp_stream_running(&bebob->rx_stream) &&
++	    amdtp_stream_running(&bebob->tx_stream) &&
++	    !amdtp_streaming_error(&bebob->rx_stream) &&
++	    !amdtp_streaming_error(&bebob->tx_stream)) {
++		bebob->lingering = true;
++		mod_delayed_work(system_wq, &bebob->linger_work, msecs_to_jiffies(fw410_linger_ms));
++		return;
+ 	}
++
++	bebob->lingering = false;
++	stop_and_release_duplex(bebob);
+ }
+ 
+ /*
+@@ -713,6 +774,14 @@ void snd_bebob_stream_stop_duplex(struct snd_bebob *bebob)
+  */
+ void snd_bebob_stream_destroy_duplex(struct snd_bebob *bebob)
+ {
++	// Initialized in snd_bebob_stream_init_duplex(); probe can fail before that.
++	if (bebob->linger_work.work.func)
++		cancel_delayed_work_sync(&bebob->linger_work);
++	if (bebob->lingering) {
++		bebob->lingering = false;
++		stop_and_release_duplex(bebob);
++	}
++
+ 	amdtp_domain_destroy(&bebob->domain);
+ 
+ 	destroy_stream(bebob, &bebob->tx_stream);

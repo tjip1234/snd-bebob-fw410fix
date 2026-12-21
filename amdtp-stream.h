@@ -181,9 +181,8 @@ struct amdtp_stream {
 	unsigned int source_node_id_field;
 	unsigned int data_block_quadlets;
 	unsigned int data_block_counter;
-	// Number of tx packets with events for which a discontinuity of the data block counter is
-	// tolerated (resynchronized) instead of stopping the stream. Set by the driver before
-	// starting; counts down from the first packet with events.
+	// tx only: number of packets with events, counted from the first one, during which a
+	// discontinuity of the data block counter is resynchronized instead of being an error.
 	unsigned int dbc_grace_packets;
 	unsigned int sph;
 	unsigned int fmt;

@@ -9,28 +9,15 @@
 
 #define READY_TIMEOUT_MS	4000
 
-// FireWire 410 stream start tuning (see patches/0006-0009).
-static unsigned int fw410_rate_settle_ms;
-module_param(fw410_rate_settle_ms, uint, 0644);
-MODULE_PARM_DESC(fw410_rate_settle_ms,
-		 "FireWire 410: wait after changing the sampling rate (default: 0)");
-
 static unsigned int fw410_linger_ms = 600000;
 module_param(fw410_linger_ms, uint, 0644);
 MODULE_PARM_DESC(fw410_linger_ms,
-		 "FireWire 410: keep streaming this long after the device is closed, so reopening at the same rate starts instantly; 0 disables (default: 600000)");
+		 "FireWire 410: keep streaming this long after the device is closed; 0 disables (default: 600000)");
 
 static unsigned int fw410_dbc_grace_ms = 500;
 module_param(fw410_dbc_grace_ms, uint, 0644);
 MODULE_PARM_DESC(fw410_dbc_grace_ms,
 		 "FireWire 410: tolerate data block counter jumps this long after the first packet with events (default: 500)");
-
-// Cycles to skip at the start of the tx stream for devices with initially discontinuous
-// packets. 16000 (2 s) is the long-standing value; the FW410 uses the grace window instead.
-static unsigned int fw410_init_skip_ms = 0;
-module_param(fw410_init_skip_ms, uint, 0644);
-MODULE_PARM_DESC(fw410_init_skip_ms,
-		 "FireWire 410: ignore incoming packets this long after the stream starts (default: 0)");
 
 /*
  * NOTE;
@@ -132,11 +119,9 @@ snd_bebob_stream_set_rate(struct snd_bebob *bebob, unsigned int rate)
 
 	/*
 	 * Some devices need a bit time for transition.
-	 * 300msec is got by some experiments.
+	 * 300msec is got by some experiments. The FW410 needs none (no failures measured).
 	 */
-	if (bebob->spec == &maudio_fw410_spec)
-		msleep(min(fw410_rate_settle_ms, 1000u));
-	else
+	if (bebob->spec != &maudio_fw410_spec)
 		msleep(300);
 end:
 	return err;
@@ -527,7 +512,6 @@ int snd_bebob_stream_init_duplex(struct snd_bebob *bebob)
 	int err;
 
 	INIT_DELAYED_WORK(&bebob->linger_work, linger_work_func);
-	bebob->lingering = false;
 
 	err = init_stream(bebob, &bebob->tx_stream);
 	if (err < 0)
@@ -593,8 +577,8 @@ int snd_bebob_stream_reserve_duplex(struct snd_bebob *bebob, unsigned int rate,
 		rate = curr_rate;
 
 	if (bebob->lingering) {
-		// Not _sync: the work takes bebob->mutex, which the caller holds. If it is already
-		// waiting for the mutex it sees lingering == false and does nothing.
+		// Not _sync: linger_work takes bebob->mutex, held by the caller. If it is already
+		// waiting for the mutex it finds lingering == false and does nothing.
 		cancel_delayed_work(&bebob->linger_work);
 		bebob->lingering = false;
 
@@ -605,7 +589,7 @@ int snd_bebob_stream_reserve_duplex(struct snd_bebob *bebob, unsigned int rate,
 		    amdtp_stream_running(&bebob->tx_stream) &&
 		    !amdtp_streaming_error(&bebob->rx_stream) &&
 		    !amdtp_streaming_error(&bebob->tx_stream))
-			return 0;	// reuse the running streams as they are
+			return 0;
 
 		stop_and_release_duplex(bebob);
 	}
@@ -626,8 +610,7 @@ int snd_bebob_stream_reserve_duplex(struct snd_bebob *bebob, unsigned int rate,
 		//
 		// For firmware customized by M-Audio, refer to next NOTE.
 		//
-		// The FW410 needs no new SET SIGNAL FORMAT when the rate is unchanged; skipping it
-		// saves the two AV/C transactions and the settle time on every stream start.
+		// The FW410 needs no SET SIGNAL FORMAT when the rate is unchanged.
 		if (bebob->spec == &maudio_fw410_spec && curr_rate == rate)
 			err = 0;
 		else
@@ -712,8 +695,6 @@ retry:
 
 		if (!(bebob->quirks & SND_BEBOB_QUIRK_INITIAL_DISCONTINUOUS_DBC))
 			tx_init_skip_cycles = 0;
-		else if (bebob->spec == &maudio_fw410_spec)
-			tx_init_skip_cycles = min(fw410_init_skip_ms, 2000u) * 8;	// 8000 cycles/s
 		else
 			tx_init_skip_cycles = 16000;
 
@@ -725,7 +706,7 @@ retry:
 		// receives inadequate sequence of value in syt field of CIP header. In the case,
 		// the request to break CMP connection is often corrupted, then any transaction
 		// results in unrecoverable error, sometimes generate bus-reset.
-		// Packets with events: 8 kHz cycles, 3 of 4 cycles carry events in blocking mode.
+		// Packets with events: 6 of the 8 isochronous cycles per ms in blocking mode.
 		bebob->tx_stream.dbc_grace_packets = (bebob->spec == &maudio_fw410_spec) ?
 						     min(fw410_dbc_grace_ms, 5000u) * 6 : 0;
 
@@ -770,20 +751,21 @@ error:
 
 void snd_bebob_stream_stop_duplex(struct snd_bebob *bebob)
 {
-	if (bebob->substreams_counter == 0) {
-		if (bebob->spec == &maudio_fw410_spec && fw410_linger_ms > 0 &&
-		    amdtp_stream_running(&bebob->rx_stream) &&
-		    amdtp_stream_running(&bebob->tx_stream) &&
-		    !amdtp_streaming_error(&bebob->rx_stream) &&
-		    !amdtp_streaming_error(&bebob->tx_stream)) {
-			bebob->lingering = true;
-			mod_delayed_work(system_wq, &bebob->linger_work,
-					 msecs_to_jiffies(fw410_linger_ms));
-			return;
-		}
-		bebob->lingering = false;
-		stop_and_release_duplex(bebob);
+	if (bebob->substreams_counter > 0)
+		return;
+
+	if (bebob->spec == &maudio_fw410_spec && fw410_linger_ms > 0 &&
+	    amdtp_stream_running(&bebob->rx_stream) &&
+	    amdtp_stream_running(&bebob->tx_stream) &&
+	    !amdtp_streaming_error(&bebob->rx_stream) &&
+	    !amdtp_streaming_error(&bebob->tx_stream)) {
+		bebob->lingering = true;
+		mod_delayed_work(system_wq, &bebob->linger_work, msecs_to_jiffies(fw410_linger_ms));
+		return;
 	}
+
+	bebob->lingering = false;
+	stop_and_release_duplex(bebob);
 }
 
 /*
@@ -792,7 +774,7 @@ void snd_bebob_stream_stop_duplex(struct snd_bebob *bebob)
  */
 void snd_bebob_stream_destroy_duplex(struct snd_bebob *bebob)
 {
-	// Initialized in snd_bebob_stream_init_duplex(); probe may fail before that.
+	// Initialized in snd_bebob_stream_init_duplex(); probe can fail before that.
 	if (bebob->linger_work.work.func)
 		cancel_delayed_work_sync(&bebob->linger_work);
 	if (bebob->lingering) {

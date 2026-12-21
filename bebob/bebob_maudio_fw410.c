@@ -36,17 +36,11 @@
 #define TO_DEV(v)		((s16)((v) * (1 << UNIT_SHIFT)))
 #define TO_CTL(v)		((long)(v) >> UNIT_SHIFT)
 
-static bool knob = true;
-module_param(knob, bool, 0444);
-MODULE_PARM_DESC(knob, "FireWire 410: front panel knob drives Master volume (default: true)");
-
 static unsigned int knob_step = 2;
 module_param(knob_step, uint, 0644);
 MODULE_PARM_DESC(knob_step, "FireWire 410: Master change per knob poll while turning, in dB (default: 2)");
 
-static unsigned int knob_poll_ms = 50;
-module_param(knob_poll_ms, uint, 0644);
-MODULE_PARM_DESC(knob_poll_ms, "FireWire 410: knob poll interval in ms (default: 50)");
+#define KNOB_POLL_MS		50
 
 enum fw410_range { RANGE_ANALOG, RANGE_SPDIF, RANGE_HP };
 
@@ -94,10 +88,9 @@ struct fw410_mixer {
 
 enum { CTL_READ, CTL_WRITE };
 
-static int fw410_avc_feature(struct fw_unit *unit, u8 fb_id, u8 channel,
-			     u8 selector, s16 *value, int action)
+/* AV/C FUNCTION BLOCK command for the volume of a feature function block */
+static int fw410_avc_volume(struct fw_unit *unit, u8 fb_id, u8 channel, s16 *value, int action)
 {
-	unsigned int len = selector == 0x02 ? 12 : 11;	/* volume : mute */
 	u8 *buf;
 	int err;
 
@@ -113,45 +106,24 @@ static int fw410_avc_feature(struct fw_unit *unit, u8 fb_id, u8 channel,
 	buf[5] = 0x10;		/* current */
 	buf[6] = 0x02;		/* selector length */
 	buf[7] = channel;
-	buf[8] = selector;	/* 0x01 mute, 0x02 volume */
-	if (selector == 0x02) {
-		buf[9] = 0x02;
-		if (action == CTL_READ) {
-			buf[10] = 0xff;
-			buf[11] = 0xff;
-		} else {
-			buf[10] = (u16)*value >> 8;
-			buf[11] = (u16)*value & 0xff;
-		}
-	} else {
-		buf[9] = 0x01;
-		if (action == CTL_READ)
-			buf[10] = 0xff;
-		else
-			buf[10] = *value ? 0x70 : 0x60;
-	}
+	buf[8] = 0x02;		/* volume */
+	buf[9] = 0x02;		/* data length */
+	buf[10] = action == CTL_READ ? 0xff : (u16)*value >> 8;
+	buf[11] = action == CTL_READ ? 0xff : (u16)*value & 0xff;
 
-	err = fcp_avc_transaction(unit, buf, len, buf, len,
+	err = fcp_avc_transaction(unit, buf, 12, buf, 12,
 				  BIT(1) | BIT(2) | BIT(3) | BIT(4) | BIT(5) |
 				  BIT(6) | BIT(7) | BIT(8) | BIT(9));
-	if (err < 0)
-		goto end;
-	if (err < len) {
+	if (err >= 0 && err < 12)
 		err = -EIO;
-		goto end;
-	}
-	if (buf[0] != (action == CTL_READ ? 0x0c : 0x09)) {	/* STABLE : ACCEPTED */
+	else if (err >= 0 && buf[0] != (action == CTL_READ ? 0x0c : 0x09))	/* STABLE : ACCEPTED */
 		err = buf[0] == 0x08 ? -ENOSYS : -EIO;
-		goto end;
-	}
-	if (action == CTL_READ) {
-		if (selector == 0x02)
+	else if (err >= 0) {
+		if (action == CTL_READ)
 			*value = (s16)((buf[10] << 8) | buf[11]);
-		else
-			*value = buf[10] == 0x70;
+		err = 0;
 	}
-	err = 0;
-end:
+
 	kfree(buf);
 	return err;
 }
@@ -159,8 +131,7 @@ end:
 static int fw410_write_vol(struct fw410_mixer *m, unsigned int out,
 			   unsigned int channel, s16 value)
 {
-	return fw410_avc_feature(m->bebob->unit, fw410_outs[out].fb_id, channel,
-				 0x02, &value, CTL_WRITE);
+	return fw410_avc_volume(m->bebob->unit, fw410_outs[out].fb_id, channel, &value, CTL_WRITE);
 }
 
 static int fw410_write_master(struct fw410_mixer *m, s16 value)
@@ -321,7 +292,7 @@ static void fw410_knob_work(struct work_struct *work)
 
 	if (READ_ONCE(m->knob_running))
 		schedule_delayed_work(&m->knob_work,
-				      msecs_to_jiffies(max(knob_poll_ms, 10u)));
+				      msecs_to_jiffies(KNOB_POLL_MS));
 }
 
 static int fw410_add_ctl(struct fw410_mixer *m, struct snd_kcontrol_new *tmpl,
@@ -364,8 +335,8 @@ int snd_bebob_maudio_fw410_create_mixer(struct snd_bebob *bebob)
 	/* the per-output volumes keep what the device holds */
 	for (i = 0; i < FW410_OUTS; i++) {
 		for (ch = 0; ch < 2; ch++) {
-			err = fw410_avc_feature(bebob->unit, fw410_outs[i].fb_id,
-						ch + 1, 0x02, &v, CTL_READ);
+			err = fw410_avc_volume(bebob->unit, fw410_outs[i].fb_id, ch + 1, &v,
+					       CTL_READ);
 			if (err < 0)
 				goto fail;
 			v = clamp_t(s16, v, range_min[fw410_outs[i].range], 0);
@@ -428,10 +399,10 @@ void snd_bebob_maudio_fw410_start_knob(struct snd_bebob *bebob)
 {
 	struct fw410_mixer *m = bebob->fw410_mixer;
 
-	if (!m || !knob || !m->master_ctl)
+	if (!m || !m->master_ctl)
 		return;
 	WRITE_ONCE(m->knob_running, true);
-	schedule_delayed_work(&m->knob_work, msecs_to_jiffies(knob_poll_ms));
+	schedule_delayed_work(&m->knob_work, msecs_to_jiffies(KNOB_POLL_MS));
 }
 
 void snd_bebob_maudio_fw410_stop_knob(struct snd_bebob *bebob)

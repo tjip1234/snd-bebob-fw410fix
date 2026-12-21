@@ -100,8 +100,8 @@ struct snd_bebob {
 	struct cmp_connection in_conn;
 	unsigned int substreams_counter;
 
-	// FW410: streams kept running after the last substream is released (see
-	// snd_bebob_stream_stop_duplex()); stopped by linger_work or reused by the next reserve.
+	// FW410: streams kept running after the last substream is released, so a reopen at the
+	// same rate and period size reuses them. Stopped by linger_work.
 	bool lingering;
 	struct delayed_work linger_work;
 
@@ -120,7 +120,7 @@ struct snd_bebob {
 	/* for M-Audio special devices */
 	void *maudio_special_quirk;
 
-	/* for M-Audio FireWire 410 mixer and front panel knob */
+	/* M-Audio FireWire 410 mixer and front panel knob */
 	void *fw410_mixer;
 
 	struct amdtp_domain domain;

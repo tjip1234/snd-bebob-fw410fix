@@ -1,4 +1,8 @@
-ALSA: firewire-lib: defer XRUN stop from isoc work to period work (fix deadlock)
+From 0a688e5f8f35893b7d7b196a89f61df7976263f7 Mon Sep 17 00:00:00 2001
+From: tjip1234 <rafaeldiederen@gmail.com>
+Date: Mon, 21 Dec 2026 22:02:56 +0100
+Subject: [PATCH 4/7] ALSA: firewire-lib: defer XRUN stop from isoc work to
+ period work (fix deadlock)
 
 Since 6.12 isochronous contexts are processed in a workqueue. The PCM .pointer callback
 (amdtp_domain_stream_pcm_pointer) calls fw_iso_context_flush_completions(), which waits for
@@ -30,10 +34,15 @@ instead of stopping the substream directly. snd_pcm_period_elapsed() then calls 
 callback, which returns SNDRV_PCM_POS_XRUN, and ALSA PCM core stops the substream as XRUN.
 pcm_period_work() runs on system_highpri_wq and does not hold any isoc context, so it can
 wait for the stream lock safely.
+---
+ amdtp-stream.c | 17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
 
---- amdtp-stream.c	2026-12-21 18:42:57.671715191 +0100
-+++ amdtp-stream.c	2026-12-21 18:42:57.723715192 +0100
-@@ -1079,13 +1079,18 @@
+diff --git a/amdtp-stream.c b/amdtp-stream.c
+index cb3fd67..3e56f8b 100644
+--- a/amdtp-stream.c
++++ b/amdtp-stream.c
+@@ -1079,13 +1079,18 @@ static inline void cancel_stream(struct amdtp_stream *s)
  	s->packet_index = -1;
  	wake_up(&s->ready_wait);
  

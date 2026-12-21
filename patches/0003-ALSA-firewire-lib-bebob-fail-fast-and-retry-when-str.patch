@@ -1,4 +1,8 @@
-ALSA: firewire-lib/bebob: fail fast and retry when stream start is lost
+From 3846b868b00008fa4a68762468efe798192cfb21 Mon Sep 17 00:00:00 2001
+From: tjip1234 <rafaeldiederen@gmail.com>
+Date: Mon, 21 Dec 2026 22:02:51 +0100
+Subject: [PATCH 3/7] ALSA: firewire-lib/bebob: fail fast and retry when stream
+ start is lost
 
 The M-Audio FireWire 410 at 96 kHz occasionally loses/skips one packet right
 at the start of streaming ("Detect discontinuity of CIP: 10 20", about 1 in 8
@@ -13,10 +17,29 @@ and then PCM prepare fails with -ETIMEDOUT. Once running, streams are stable.
 - bebob: amdtp_domain_stop() resets events_per_period, so restore the value
   from hw_params after stopping (also on the existing recovery path after a
   streaming error), instead of silently restarting with the 10 ms default.
+---
+ amdtp-stream.c       |  1 +
+ amdtp-stream.h       |  5 ++++-
+ bebob/bebob_stream.c | 14 ++++++++++++++
+ 3 files changed, 19 insertions(+), 1 deletion(-)
 
+diff --git a/amdtp-stream.c b/amdtp-stream.c
+index 847809b..cb3fd67 100644
+--- a/amdtp-stream.c
++++ b/amdtp-stream.c
+@@ -1077,6 +1077,7 @@ static inline void cancel_stream(struct amdtp_stream *s)
+ 	struct work_struct *work = current_work();
+ 
+ 	s->packet_index = -1;
++	wake_up(&s->ready_wait);
+ 
+ 	// Detect work items for any isochronous context. The work item for pcm_period_work()
+ 	// should be avoided since the call of snd_pcm_period_elapsed() can reach via
+diff --git a/amdtp-stream.h b/amdtp-stream.h
+index ec10270..2d58446 100644
 --- a/amdtp-stream.h
 +++ b/amdtp-stream.h
-@@ -362,7 +362,10 @@
+@@ -362,7 +362,10 @@ static inline bool amdtp_domain_wait_ready(struct amdtp_domain *d, unsigned int
  	list_for_each_entry(s, &d->streams, list) {
  		unsigned int j = msecs_to_jiffies(timeout_ms);
  
@@ -28,19 +51,11 @@ and then PCM prepare fails with -ETIMEDOUT. Once running, streams are stable.
  			return false;
  	}
  
---- a/amdtp-stream.c
-+++ b/amdtp-stream.c
-@@ -1077,6 +1077,7 @@
- 	struct work_struct *work = current_work();
- 
- 	s->packet_index = -1;
-+	wake_up(&s->ready_wait);
- 
- 	// Detect work items for any isochronous context. The work item for pcm_period_work()
- 	// should be avoided since the call of snd_pcm_period_elapsed() can reach via
+diff --git a/bebob/bebob_stream.c b/bebob/bebob_stream.c
+index 8629b14..fd10028 100644
 --- a/bebob/bebob_stream.c
 +++ b/bebob/bebob_stream.c
-@@ -592,6 +592,9 @@
+@@ -592,6 +592,9 @@ int snd_bebob_stream_reserve_duplex(struct snd_bebob *bebob, unsigned int rate,
  
  int snd_bebob_stream_start_duplex(struct snd_bebob *bebob)
  {
@@ -50,7 +65,7 @@ and then PCM prepare fails with -ETIMEDOUT. Once running, streams are stable.
  	int err;
  
  	// Need no substreams.
-@@ -603,8 +606,12 @@
+@@ -603,8 +606,12 @@ int snd_bebob_stream_start_duplex(struct snd_bebob *bebob)
  	    amdtp_streaming_error(&bebob->tx_stream)) {
  		amdtp_domain_stop(&bebob->domain);
  		break_both_connections(bebob);
@@ -63,7 +78,7 @@ and then PCM prepare fails with -ETIMEDOUT. Once running, streams are stable.
  	if (!amdtp_stream_running(&bebob->rx_stream)) {
  		enum snd_bebob_clock_type src;
  		unsigned int curr_rate;
-@@ -670,6 +677,13 @@
+@@ -670,6 +677,13 @@ int snd_bebob_stream_start_duplex(struct snd_bebob *bebob)
  error:
  	amdtp_domain_stop(&bebob->domain);
  	break_both_connections(bebob);

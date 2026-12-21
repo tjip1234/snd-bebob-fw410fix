@@ -1,4 +1,8 @@
-ALSA: bebob: serialize stream start in PCM prepare with bebob->mutex
+From a51e390bf710d8c9fb78343df43af7855980442a Mon Sep 17 00:00:00 2001
+From: tjip1234 <rafaeldiederen@gmail.com>
+Date: Mon, 21 Dec 2026 22:02:51 +0100
+Subject: [PATCH 1/7] ALSA: bebob: serialize stream start in PCM prepare with
+ bebob->mutex
 
 pcm_capture_prepare() and pcm_playback_prepare() call
 snd_bebob_stream_start_duplex() without holding bebob->mutex, while
@@ -15,26 +19,31 @@ FireWire 410 unresponsive to all further transactions until power-cycled.
 
 Hold bebob->mutex around start_duplex in both prepare callbacks, as the
 oxfw, dice, motu, fireface, digi00x and tascam drivers already do.
+---
+ bebob/bebob_pcm.c | 4 ++++
+ 1 file changed, 4 insertions(+)
 
+diff --git a/bebob/bebob_pcm.c b/bebob/bebob_pcm.c
+index 360ebf3..99caed6 100644
 --- a/bebob/bebob_pcm.c
 +++ b/bebob/bebob_pcm.c
 @@ -252,7 +252,9 @@ pcm_capture_prepare(struct snd_pcm_substream *substream)
  	struct snd_bebob *bebob = substream->private_data;
  	int err;
-
+ 
 +	mutex_lock(&bebob->mutex);
  	err = snd_bebob_stream_start_duplex(bebob);
 +	mutex_unlock(&bebob->mutex);
  	if (err >= 0)
  		amdtp_stream_pcm_prepare(&bebob->tx_stream);
-
+ 
 @@ -264,7 +266,9 @@ pcm_playback_prepare(struct snd_pcm_substream *substream)
  	struct snd_bebob *bebob = substream->private_data;
  	int err;
-
+ 
 +	mutex_lock(&bebob->mutex);
  	err = snd_bebob_stream_start_duplex(bebob);
 +	mutex_unlock(&bebob->mutex);
  	if (err >= 0)
  		amdtp_stream_pcm_prepare(&bebob->rx_stream);
-
+ 

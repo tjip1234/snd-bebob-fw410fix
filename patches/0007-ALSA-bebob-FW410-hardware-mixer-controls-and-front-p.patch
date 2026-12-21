@@ -1,6 +1,36 @@
-diff -uN bebob/Makefile snd-bebob-fw410fix-1.3/bebob/Makefile
---- bebob/Makefile	2026-12-21 14:09:19.609052508 +0100
-+++ bebob/Makefile	2026-12-21 16:34:58.581393448 +0100
+From 97e50d3190cb6457e947cc52a15504e5d0d4f338 Mon Sep 17 00:00:00 2001
+From: tjip1234 <rafaeldiederen@gmail.com>
+Date: Mon, 21 Dec 2026 22:04:12 +0100
+Subject: [PATCH 7/7] ALSA: bebob: FW410 hardware mixer controls and
+ front-panel knob
+
+The FW410 had no mixer controls. Add ALSA volume controls for the device's AV/C
+feature function blocks (IDs as used by FFADO):
+
+  Master Playback Volume                  0x0a-0x0d channel 0, -127..0 dB
+  Analog Out 1/2 .. 7/8 Playback Volume   0x0a-0x0d channels 1/2, -127..0 dB
+  S/PDIF Out Playback Volume              0x0e, -128 (mute)..0 dB
+  Headphone Playback Volume               0x0f, -48..0 dB
+
+1 dB steps (the device ignores finer values). The blocks accept MUTE but the
+audio is not affected, so no switches are offered.
+
+The free-spinning MASTER VOLUME encoder is not handled by the firmware; its state
+is byte 73 of the M-Audio meter block at 0xffc700600000 (0 idle, 1 CW, 2 CCW).
+Poll it every 50 ms and move Master by knob_step dB (default 2). Master is set to
+0 dB on attach; the other controls keep the device state.
+---
+ bebob/Makefile             |   2 +-
+ bebob/bebob.c              |  10 +
+ bebob/bebob.h              |   7 +
+ bebob/bebob_maudio_fw410.c | 429 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 447 insertions(+), 1 deletion(-)
+ create mode 100644 bebob/bebob_maudio_fw410.c
+
+diff --git a/bebob/Makefile b/bebob/Makefile
+index b913e80..031828b 100644
+--- a/bebob/Makefile
++++ b/bebob/Makefile
 @@ -1,6 +1,6 @@
  # SPDX-License-Identifier: GPL-2.0
  snd-bebob-y := bebob_command.o bebob_stream.o bebob_proc.o bebob_midi.o \
@@ -9,10 +39,11 @@ diff -uN bebob/Makefile snd-bebob-fw410fix-1.3/bebob/Makefile
 +		  bebob_yamaha_terratec.o bebob_focusrite.o bebob_maudio.o bebob_maudio_fw410.o \
  		  bebob.o
  obj-$(CONFIG_SND_BEBOB) += snd-bebob.o
-diff -uN bebob/bebob.c snd-bebob-fw410fix-1.3/bebob/bebob.c
---- bebob/bebob.c	2026-12-21 14:09:19.609052508 +0100
-+++ bebob/bebob.c	2026-12-21 16:34:58.581393448 +0100
-@@ -126,6 +126,7 @@
+diff --git a/bebob/bebob.c b/bebob/bebob.c
+index 2ba5962..af4bb51 100644
+--- a/bebob/bebob.c
++++ b/bebob/bebob.c
+@@ -126,6 +126,7 @@ bebob_card_free(struct snd_card *card)
  	clear_bit(bebob->card_index, devices_used);
  	mutex_unlock(&devices_mutex);
  
@@ -20,11 +51,11 @@ diff -uN bebob/bebob.c snd-bebob-fw410fix-1.3/bebob/bebob.c
  	snd_bebob_stream_destroy_duplex(bebob);
  
  	mutex_destroy(&bebob->mutex);
-@@ -277,10 +278,16 @@
+@@ -277,10 +278,16 @@ static int bebob_probe(struct fw_unit *unit, const struct ieee1394_device_id *en
  	if (err < 0)
  		goto error;
  
-+	// Not fatal: audio streaming works without the mixer.
++	// Not fatal: streaming works without the mixer.
 +	if (bebob->spec == &maudio_fw410_spec)
 +		snd_bebob_maudio_fw410_create_mixer(bebob);
 +
@@ -37,7 +68,7 @@ diff -uN bebob/bebob.c snd-bebob-fw410fix-1.3/bebob/bebob.c
  	if (entry->vendor_id == VEN_MAUDIO &&
  	    (entry->model_id == MODEL_MAUDIO_FW1814 || entry->model_id == MODEL_MAUDIO_PROJECTMIX)) {
  		// This is a workaround. This bus reset seems to have an effect to make devices
-@@ -333,6 +340,9 @@
+@@ -333,6 +340,9 @@ static void bebob_remove(struct fw_unit *unit)
  	if (bebob == NULL)
  		return;
  
@@ -47,20 +78,21 @@ diff -uN bebob/bebob.c snd-bebob-fw410fix-1.3/bebob/bebob.c
  	// Block till all of ALSA character devices are released.
  	snd_card_free(bebob->card);
  }
-diff -uN bebob/bebob.h snd-bebob-fw410fix-1.3/bebob/bebob.h
---- bebob/bebob.h	2026-12-21 14:09:19.609052508 +0100
-+++ bebob/bebob.h	2026-12-21 16:34:58.581393448 +0100
-@@ -115,6 +115,9 @@
+diff --git a/bebob/bebob.h b/bebob/bebob.h
+index 569db04..5cf44c2 100644
+--- a/bebob/bebob.h
++++ b/bebob/bebob.h
+@@ -120,6 +120,9 @@ struct snd_bebob {
  	/* for M-Audio special devices */
  	void *maudio_special_quirk;
  
-+	/* for M-Audio FireWire 410 mixer and front panel knob */
++	/* M-Audio FireWire 410 mixer and front panel knob */
 +	void *fw410_mixer;
 +
  	struct amdtp_domain domain;
  };
  
-@@ -252,5 +255,9 @@
+@@ -257,5 +260,9 @@ extern const struct snd_bebob_spec maudio_nrv10_spec;
  extern const struct snd_bebob_spec maudio_special_spec;
  int snd_bebob_maudio_special_discover(struct snd_bebob *bebob, bool is1814);
  int snd_bebob_maudio_load_firmware(struct fw_unit *unit);
@@ -70,10 +102,12 @@ diff -uN bebob/bebob.h snd-bebob-fw410fix-1.3/bebob/bebob.h
 +void snd_bebob_maudio_fw410_free_mixer(struct snd_bebob *bebob);
  
  #endif
-diff -uN bebob/bebob_maudio_fw410.c snd-bebob-fw410fix-1.3/bebob/bebob_maudio_fw410.c
---- bebob/bebob_maudio_fw410.c	1970-01-01 01:00:00.000000000 +0100
-+++ bebob/bebob_maudio_fw410.c	2026-12-21 16:34:58.581393448 +0100
-@@ -0,0 +1,458 @@
+diff --git a/bebob/bebob_maudio_fw410.c b/bebob/bebob_maudio_fw410.c
+new file mode 100644
+index 0000000..62ea159
+--- /dev/null
++++ b/bebob/bebob_maudio_fw410.c
+@@ -0,0 +1,429 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bebob_maudio_fw410.c - mixer controls and front-panel knob for
@@ -112,17 +146,11 @@ diff -uN bebob/bebob_maudio_fw410.c snd-bebob-fw410fix-1.3/bebob/bebob_maudio_fw
 +#define TO_DEV(v)		((s16)((v) * (1 << UNIT_SHIFT)))
 +#define TO_CTL(v)		((long)(v) >> UNIT_SHIFT)
 +
-+static bool knob = true;
-+module_param(knob, bool, 0444);
-+MODULE_PARM_DESC(knob, "FireWire 410: front panel knob drives Master volume (default: true)");
-+
 +static unsigned int knob_step = 2;
 +module_param(knob_step, uint, 0644);
 +MODULE_PARM_DESC(knob_step, "FireWire 410: Master change per knob poll while turning, in dB (default: 2)");
 +
-+static unsigned int knob_poll_ms = 50;
-+module_param(knob_poll_ms, uint, 0644);
-+MODULE_PARM_DESC(knob_poll_ms, "FireWire 410: knob poll interval in ms (default: 50)");
++#define KNOB_POLL_MS		50
 +
 +enum fw410_range { RANGE_ANALOG, RANGE_SPDIF, RANGE_HP };
 +
@@ -170,10 +198,9 @@ diff -uN bebob/bebob_maudio_fw410.c snd-bebob-fw410fix-1.3/bebob/bebob_maudio_fw
 +
 +enum { CTL_READ, CTL_WRITE };
 +
-+static int fw410_avc_feature(struct fw_unit *unit, u8 fb_id, u8 channel,
-+			     u8 selector, s16 *value, int action)
++/* AV/C FUNCTION BLOCK command for the volume of a feature function block */
++static int fw410_avc_volume(struct fw_unit *unit, u8 fb_id, u8 channel, s16 *value, int action)
 +{
-+	unsigned int len = selector == 0x02 ? 12 : 11;	/* volume : mute */
 +	u8 *buf;
 +	int err;
 +
@@ -189,45 +216,24 @@ diff -uN bebob/bebob_maudio_fw410.c snd-bebob-fw410fix-1.3/bebob/bebob_maudio_fw
 +	buf[5] = 0x10;		/* current */
 +	buf[6] = 0x02;		/* selector length */
 +	buf[7] = channel;
-+	buf[8] = selector;	/* 0x01 mute, 0x02 volume */
-+	if (selector == 0x02) {
-+		buf[9] = 0x02;
-+		if (action == CTL_READ) {
-+			buf[10] = 0xff;
-+			buf[11] = 0xff;
-+		} else {
-+			buf[10] = (u16)*value >> 8;
-+			buf[11] = (u16)*value & 0xff;
-+		}
-+	} else {
-+		buf[9] = 0x01;
-+		if (action == CTL_READ)
-+			buf[10] = 0xff;
-+		else
-+			buf[10] = *value ? 0x70 : 0x60;
-+	}
++	buf[8] = 0x02;		/* volume */
++	buf[9] = 0x02;		/* data length */
++	buf[10] = action == CTL_READ ? 0xff : (u16)*value >> 8;
++	buf[11] = action == CTL_READ ? 0xff : (u16)*value & 0xff;
 +
-+	err = fcp_avc_transaction(unit, buf, len, buf, len,
++	err = fcp_avc_transaction(unit, buf, 12, buf, 12,
 +				  BIT(1) | BIT(2) | BIT(3) | BIT(4) | BIT(5) |
 +				  BIT(6) | BIT(7) | BIT(8) | BIT(9));
-+	if (err < 0)
-+		goto end;
-+	if (err < len) {
++	if (err >= 0 && err < 12)
 +		err = -EIO;
-+		goto end;
-+	}
-+	if (buf[0] != (action == CTL_READ ? 0x0c : 0x09)) {	/* STABLE : ACCEPTED */
++	else if (err >= 0 && buf[0] != (action == CTL_READ ? 0x0c : 0x09))	/* STABLE : ACCEPTED */
 +		err = buf[0] == 0x08 ? -ENOSYS : -EIO;
-+		goto end;
-+	}
-+	if (action == CTL_READ) {
-+		if (selector == 0x02)
++	else if (err >= 0) {
++		if (action == CTL_READ)
 +			*value = (s16)((buf[10] << 8) | buf[11]);
-+		else
-+			*value = buf[10] == 0x70;
++		err = 0;
 +	}
-+	err = 0;
-+end:
++
 +	kfree(buf);
 +	return err;
 +}
@@ -235,8 +241,7 @@ diff -uN bebob/bebob_maudio_fw410.c snd-bebob-fw410fix-1.3/bebob/bebob_maudio_fw
 +static int fw410_write_vol(struct fw410_mixer *m, unsigned int out,
 +			   unsigned int channel, s16 value)
 +{
-+	return fw410_avc_feature(m->bebob->unit, fw410_outs[out].fb_id, channel,
-+				 0x02, &value, CTL_WRITE);
++	return fw410_avc_volume(m->bebob->unit, fw410_outs[out].fb_id, channel, &value, CTL_WRITE);
 +}
 +
 +static int fw410_write_master(struct fw410_mixer *m, s16 value)
@@ -397,7 +402,7 @@ diff -uN bebob/bebob_maudio_fw410.c snd-bebob-fw410fix-1.3/bebob/bebob_maudio_fw
 +
 +	if (READ_ONCE(m->knob_running))
 +		schedule_delayed_work(&m->knob_work,
-+				      msecs_to_jiffies(max(knob_poll_ms, 10u)));
++				      msecs_to_jiffies(KNOB_POLL_MS));
 +}
 +
 +static int fw410_add_ctl(struct fw410_mixer *m, struct snd_kcontrol_new *tmpl,
@@ -440,8 +445,8 @@ diff -uN bebob/bebob_maudio_fw410.c snd-bebob-fw410fix-1.3/bebob/bebob_maudio_fw
 +	/* the per-output volumes keep what the device holds */
 +	for (i = 0; i < FW410_OUTS; i++) {
 +		for (ch = 0; ch < 2; ch++) {
-+			err = fw410_avc_feature(bebob->unit, fw410_outs[i].fb_id,
-+						ch + 1, 0x02, &v, CTL_READ);
++			err = fw410_avc_volume(bebob->unit, fw410_outs[i].fb_id, ch + 1, &v,
++					       CTL_READ);
 +			if (err < 0)
 +				goto fail;
 +			v = clamp_t(s16, v, range_min[fw410_outs[i].range], 0);
@@ -504,10 +509,10 @@ diff -uN bebob/bebob_maudio_fw410.c snd-bebob-fw410fix-1.3/bebob/bebob_maudio_fw
 +{
 +	struct fw410_mixer *m = bebob->fw410_mixer;
 +
-+	if (!m || !knob || !m->master_ctl)
++	if (!m || !m->master_ctl)
 +		return;
 +	WRITE_ONCE(m->knob_running, true);
-+	schedule_delayed_work(&m->knob_work, msecs_to_jiffies(knob_poll_ms));
++	schedule_delayed_work(&m->knob_work, msecs_to_jiffies(KNOB_POLL_MS));
 +}
 +
 +void snd_bebob_maudio_fw410_stop_knob(struct snd_bebob *bebob)

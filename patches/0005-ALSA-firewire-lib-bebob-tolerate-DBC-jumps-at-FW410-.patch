@@ -1,0 +1,86 @@
+From 81aaa43b4a7c6e54f9936403d8a0e7d80dff320d Mon Sep 17 00:00:00 2001
+From: tjip1234 <rafaeldiederen@gmail.com>
+Date: Mon, 21 Dec 2026 22:03:11 +0100
+Subject: [PATCH 5/7] ALSA: firewire-lib/bebob: tolerate DBC jumps at FW410
+ stream start
+
+The M-Audio FireWire 410 transfers packets with a discontinuous data block
+counter (+16 blocks) shortly after the first packet with events in about 3-5 %
+of stream starts (measured 0.95-1.3 s after the start request, i.e. within
+~350 ms of the first events). Before the stream is ready this costs a retry;
+after it, an XRUN and a ~5 s stall in MPD.
+
+Add a per-stream grace window counted in packets with events: a DBC jump inside
+it is resynchronized and logged instead of cancelling the stream. The rx stream
+replays the tx packet sequence (data block counts and SYT), not the DBC, so
+playback is not affected. Enabled for the FW410 only (fw410_dbc_grace_ms, 500).
+
+Measured over 600 starts at rotating rates: 0 errors, 0 retries, 25 tolerated
+(before: 8 discontinuities per 250 starts, 2 of them mid-stream).
+---
+ amdtp-stream.c       | 9 +++++++++
+ amdtp-stream.h       | 3 +++
+ bebob/bebob_stream.c | 9 +++++++++
+ 3 files changed, 21 insertions(+)
+
+diff --git a/amdtp-stream.c b/amdtp-stream.c
+index 3e56f8b..af20870 100644
+--- a/amdtp-stream.c
++++ b/amdtp-stream.c
+@@ -810,6 +810,15 @@ static int check_cip_header(struct amdtp_stream *s, const __be32 *buf,
+ 		lost = dbc != ((*data_block_counter + dbc_interval) & 0xff);
+ 	}
+ 
++	if (lost && s->dbc_grace_packets > 0) {
++		dev_info_ratelimited(&s->unit->device,
++				     "Tolerate discontinuity of CIP at stream start: %02X %02X\n",
++				     *data_block_counter, dbc);
++		lost = false;
++	}
++	if (*data_blocks > 0 && s->dbc_grace_packets > 0)
++		--s->dbc_grace_packets;
++
+ 	if (lost) {
+ 		dev_err(&s->unit->device,
+ 			"Detect discontinuity of CIP: %02X %02X\n",
+diff --git a/amdtp-stream.h b/amdtp-stream.h
+index 2d58446..28e189a 100644
+--- a/amdtp-stream.h
++++ b/amdtp-stream.h
+@@ -181,6 +181,9 @@ struct amdtp_stream {
+ 	unsigned int source_node_id_field;
+ 	unsigned int data_block_quadlets;
+ 	unsigned int data_block_counter;
++	// tx only: number of packets with events, counted from the first one, during which a
++	// discontinuity of the data block counter is resynchronized instead of being an error.
++	unsigned int dbc_grace_packets;
+ 	unsigned int sph;
+ 	unsigned int fmt;
+ 
+diff --git a/bebob/bebob_stream.c b/bebob/bebob_stream.c
+index fd10028..d794b47 100644
+--- a/bebob/bebob_stream.c
++++ b/bebob/bebob_stream.c
+@@ -9,6 +9,11 @@
+ 
+ #define READY_TIMEOUT_MS	4000
+ 
++static unsigned int fw410_dbc_grace_ms = 500;
++module_param(fw410_dbc_grace_ms, uint, 0644);
++MODULE_PARM_DESC(fw410_dbc_grace_ms,
++		 "FireWire 410: tolerate data block counter jumps this long after the first packet with events (default: 500)");
++
+ /*
+  * NOTE;
+  * For BeBoB streams, Both of input and output CMP connection are important.
+@@ -648,6 +653,10 @@ retry:
+ 		// receives inadequate sequence of value in syt field of CIP header. In the case,
+ 		// the request to break CMP connection is often corrupted, then any transaction
+ 		// results in unrecoverable error, sometimes generate bus-reset.
++		// Packets with events: 6 of the 8 isochronous cycles per ms in blocking mode.
++		bebob->tx_stream.dbc_grace_packets = (bebob->spec == &maudio_fw410_spec) ?
++						     min(fw410_dbc_grace_ms, 5000u) * 6 : 0;
++
+ 		err = amdtp_domain_start(&bebob->domain, tx_init_skip_cycles, true, false);
+ 		if (err < 0)
+ 			goto error;
