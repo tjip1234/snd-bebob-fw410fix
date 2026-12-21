@@ -1,0 +1,79 @@
+ALSA: firewire-lib/bebob: fail fast and retry when stream start is lost
+
+The M-Audio FireWire 410 at 96 kHz occasionally loses/skips one packet right
+at the start of streaming ("Detect discontinuity of CIP: 10 20", about 1 in 8
+starts). The stream is cancelled, but amdtp_domain_wait_ready() keeps sleeping
+until READY_TIMEOUT_MS (4 s) because cancel_stream() never wakes ready_wait,
+and then PCM prepare fails with -ETIMEDOUT. Once running, streams are stable.
+
+- firewire-lib: wake ready_wait from cancel_stream(), and let
+  amdtp_domain_wait_ready() return false as soon as a stream is in error.
+- bebob: on a failed start, stop the domain, break connections and retry up
+  to two more times before reporting the error.
+- bebob: amdtp_domain_stop() resets events_per_period, so restore the value
+  from hw_params after stopping (also on the existing recovery path after a
+  streaming error), instead of silently restarting with the 10 ms default.
+
+--- a/amdtp-stream.h
++++ b/amdtp-stream.h
+@@ -362,7 +362,10 @@
+ 	list_for_each_entry(s, &d->streams, list) {
+ 		unsigned int j = msecs_to_jiffies(timeout_ms);
+ 
+-		if (wait_event_interruptible_timeout(s->ready_wait, s->ready_processing, j) <= 0)
++		if (wait_event_interruptible_timeout(s->ready_wait,
++				s->ready_processing || amdtp_streaming_error(s), j) <= 0)
++			return false;
++		if (amdtp_streaming_error(s))
+ 			return false;
+ 	}
+ 
+--- a/amdtp-stream.c
++++ b/amdtp-stream.c
+@@ -1077,6 +1077,7 @@
+ 	struct work_struct *work = current_work();
+ 
+ 	s->packet_index = -1;
++	wake_up(&s->ready_wait);
+ 
+ 	// Detect work items for any isochronous context. The work item for pcm_period_work()
+ 	// should be avoided since the call of snd_pcm_period_elapsed() can reach via
+--- a/bebob/bebob_stream.c
++++ b/bebob/bebob_stream.c
+@@ -592,6 +592,9 @@
+ 
+ int snd_bebob_stream_start_duplex(struct snd_bebob *bebob)
+ {
++	const unsigned int events_per_period = bebob->domain.events_per_period;
++	const unsigned int events_per_buffer = bebob->domain.events_per_buffer;
++	unsigned int attempt = 0;
+ 	int err;
+ 
+ 	// Need no substreams.
+@@ -603,8 +606,12 @@
+ 	    amdtp_streaming_error(&bebob->tx_stream)) {
+ 		amdtp_domain_stop(&bebob->domain);
+ 		break_both_connections(bebob);
++		// amdtp_domain_stop() clears the period; keep the one from hw_params.
++		amdtp_domain_set_events_per_period(&bebob->domain, events_per_period,
++						   events_per_buffer);
+ 	}
+ 
++retry:
+ 	if (!amdtp_stream_running(&bebob->rx_stream)) {
+ 		enum snd_bebob_clock_type src;
+ 		unsigned int curr_rate;
+@@ -670,6 +677,13 @@
+ error:
+ 	amdtp_domain_stop(&bebob->domain);
+ 	break_both_connections(bebob);
++	if (err == -ETIMEDOUT && ++attempt < 3) {
++		dev_info(&bebob->unit->device,
++			 "stream did not start cleanly, retrying (%u)\n", attempt);
++		amdtp_domain_set_events_per_period(&bebob->domain, events_per_period,
++						   events_per_buffer);
++		goto retry;
++	}
+ 	return err;
+ }
+ 

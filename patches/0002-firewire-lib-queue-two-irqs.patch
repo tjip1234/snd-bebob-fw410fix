@@ -1,0 +1,43 @@
+ALSA: firewire-lib: keep at least two IRQ points in the initial IT queue
+
+amdtp_domain_start() computes the queue size and the IRQ interval of the
+IRQ target separately, rounding each up:
+
+  queue_size        = DIV_ROUND_UP(8000 * events_per_buffer, rate)
+  idle_irq_interval = DIV_ROUND_UP(8000 * events_per_period, rate)
+
+When the buffer holds exactly two periods but the period is not a whole
+number of cycles, queue_size ends up one smaller than 2 * idle_irq_interval
+(e.g. 48 kHz, 512/1024 frames: 171 vs 2 * 86). The initial IT queue then
+holds a single packet with an IRQ. After that IRQ, skip_rx_packets() requeues
+the completed packets with the IRQ at their end, so the next IRQ comes a whole
+queue later. IR contexts in the domain are only refilled from the IRQ target,
+so the IR queue (same size) runs dry, packets from the device are lost, the
+replay cache never fills, and PCM prepare fails with -ETIMEDOUT after
+READY_TIMEOUT_MS.
+
+Observed with M-Audio FireWire 410 (snd-bebob) behind a VIA VT6315: e.g.
+48 kHz with period 2048 / buffer 4096 (speaker-test defaults) or 512/1024
+always failed, while 44.1/88.2/96 kHz with the same sizes worked.
+
+Make the queue hold at least two IRQ intervals.
+
+--- a/amdtp-stream.c
++++ b/amdtp-stream.c
+@@ -2125,6 +2125,16 @@ int amdtp_domain_start(struct amdtp_domain *d, unsigned int tx_init_skip_cycles,
+
+ 	queue_size = DIV_ROUND_UP(CYCLES_PER_SECOND * events_per_buffer,
+ 				  amdtp_rate_table[d->irq_target->sfc]);
++	// The IRQ target schedules hardware IRQ every idle_irq_interval packets in the initial
++	// queue. Unless the queue holds at least two of them, the interval of the next IRQ is the
++	// whole queue and IR contexts in the domain are not refilled in time. Both values are
++	// rounded up separately, so the queue can be one packet short; ensure it here.
++	{
++		unsigned int irq_interval = DIV_ROUND_UP(CYCLES_PER_SECOND * events_per_period,
++							 amdtp_rate_table[d->irq_target->sfc]);
++
++		queue_size = max(queue_size, 2 * irq_interval);
++	}
+
+ 	list_for_each_entry(s, &d->streams, list) {
+ 		unsigned int idle_irq_interval = 0;

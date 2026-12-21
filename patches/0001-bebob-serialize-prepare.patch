@@ -1,0 +1,40 @@
+ALSA: bebob: serialize stream start in PCM prepare with bebob->mutex
+
+pcm_capture_prepare() and pcm_playback_prepare() call
+snd_bebob_stream_start_duplex() without holding bebob->mutex, while
+hw_params, hw_free, midi_open and midi_close all hold it.
+
+When one direction is still starting (CMP connection established, waiting
+up to READY_TIMEOUT_MS for the device to begin transmitting) and the other
+direction's prepare runs, amdtp_stream_running(&bebob->rx_stream) is still
+false, so the second caller calls start_stream() again. cmp_connection_establish()
+then hits WARN_ON(c->connected) and returns -EISCONN, and the error path
+calls amdtp_domain_stop() + break_both_connections() underneath the first
+caller. Breaking the connection during start-up leaves e.g. the M-Audio
+FireWire 410 unresponsive to all further transactions until power-cycled.
+
+Hold bebob->mutex around start_duplex in both prepare callbacks, as the
+oxfw, dice, motu, fireface, digi00x and tascam drivers already do.
+
+--- a/bebob/bebob_pcm.c
++++ b/bebob/bebob_pcm.c
+@@ -252,7 +252,9 @@ pcm_capture_prepare(struct snd_pcm_substream *substream)
+ 	struct snd_bebob *bebob = substream->private_data;
+ 	int err;
+
++	mutex_lock(&bebob->mutex);
+ 	err = snd_bebob_stream_start_duplex(bebob);
++	mutex_unlock(&bebob->mutex);
+ 	if (err >= 0)
+ 		amdtp_stream_pcm_prepare(&bebob->tx_stream);
+
+@@ -264,7 +266,9 @@ pcm_playback_prepare(struct snd_pcm_substream *substream)
+ 	struct snd_bebob *bebob = substream->private_data;
+ 	int err;
+
++	mutex_lock(&bebob->mutex);
+ 	err = snd_bebob_stream_start_duplex(bebob);
++	mutex_unlock(&bebob->mutex);
+ 	if (err >= 0)
+ 		amdtp_stream_pcm_prepare(&bebob->rx_stream);
+

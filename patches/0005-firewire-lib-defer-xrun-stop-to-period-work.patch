@@ -1,0 +1,60 @@
+ALSA: firewire-lib: defer XRUN stop from isoc work to period work (fix deadlock)
+
+Since 6.12 isochronous contexts are processed in a workqueue. The PCM .pointer callback
+(amdtp_domain_stream_pcm_pointer) calls fw_iso_context_flush_completions(), which waits for
+the context's work item with disable_work_sync() while the caller holds the PCM stream lock
+(nonatomic PCM, so it is a mutex). If that work item meets a streaming error (here a CIP
+discontinuity), cancel_stream() calls snd_pcm_stop_xrun(), which waits for the same lock.
+Result: AB/BA deadlock; the player (MPD) hangs in D state and the device stays busy.
+
+Observed (M-Audio FireWire 410, Debian 6.12.122):
+
+  snd_bebob fw1.0: Detect discontinuity of CIP: 68 70
+  INFO: task kworker/u17:0:92 blocked for more than 120 seconds.
+  Workqueue: firewire-isoc-card0 ohci_isoc_context_work [firewire_ohci]
+   __mutex_lock.constprop.0+0x41f/0x730
+   snd_pcm_stop_xrun+0x28/0xa0 [snd_pcm]
+   process_ctxs_in_domain+0xae/0x150 [snd_firewire_lib]
+   flush_iso_completions+0x38/0x130 [firewire_ohci]
+   handle_it_packet+0x131/0x140 [firewire_ohci]
+  INFO: task rtio:1994 blocked for more than 120 seconds.
+   __flush_work+0x2b3/0x3a0
+   disable_work_sync+0x56/0x70
+   fw_iso_context_flush_completions+0x39/0x170 [firewire_core]
+   amdtp_domain_stream_pcm_pointer+0x3b/0x50 [snd_firewire_lib]
+   snd_pcm_update_hw_ptr0+0x6f/0x3d0 [snd_pcm]
+   snd_pcm_delay+0x57/0x160 [snd_pcm]
+
+Fix: set the PCM buffer pointer to SNDRV_PCM_POS_XRUN first, then queue pcm_period_work()
+instead of stopping the substream directly. snd_pcm_period_elapsed() then calls the pointer
+callback, which returns SNDRV_PCM_POS_XRUN, and ALSA PCM core stops the substream as XRUN.
+pcm_period_work() runs on system_highpri_wq and does not hold any isoc context, so it can
+wait for the stream lock safely.
+
+--- amdtp-stream.c	2026-12-21 18:42:57.671715191 +0100
++++ amdtp-stream.c	2026-12-21 18:42:57.723715192 +0100
+@@ -1079,13 +1079,18 @@
+ 	s->packet_index = -1;
+ 	wake_up(&s->ready_wait);
+ 
+-	// Detect work items for any isochronous context. The work item for pcm_period_work()
+-	// should be avoided since the call of snd_pcm_period_elapsed() can reach via
+-	// snd_pcm_ops.pointer() under acquiring PCM stream(group) lock and causes dead lock at
+-	// snd_pcm_stop_xrun().
+-	if (work && work != &s->period_work)
+-		amdtp_stream_pcm_abort(s);
+ 	WRITE_ONCE(s->pcm_buffer_pointer, SNDRV_PCM_POS_XRUN);
++
++	// Do not stop the PCM substream here. In the work item of an isochronous context, the
++	// PCM stream lock can be held by a user process that is waiting for this very work item
++	// in fw_iso_context_flush_completions() (called via snd_pcm_ops.pointer() under the lock,
++	// e.g. from snd_pcm_delay()). snd_pcm_stop_xrun() would then wait for that lock forever:
++	// AB/BA deadlock, observed with MPD after a CIP discontinuity. Instead let
++	// pcm_period_work() report it: snd_pcm_period_elapsed() calls the pointer callback, which
++	// returns SNDRV_PCM_POS_XRUN, and ALSA PCM core stops the substream as XRUN by itself.
++	// In user process context (work == NULL) the pointer callback returns XRUN directly.
++	if (work && work != &s->period_work && READ_ONCE(s->pcm))
++		queue_work(system_highpri_wq, &s->period_work);
+ }
+ 
+ static snd_pcm_sframes_t compute_pcm_extra_delay(struct amdtp_stream *s,
