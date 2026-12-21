@@ -13,6 +13,7 @@ Source: `sound/firewire` from Debian `linux-source-6.12`. Changes are in [`patch
 | [0001](patches/0001-bebob-serialize-prepare.patch) | Simultaneous playback + capture start races: `WARN_ON` in `cmp.c`, `-EISCONN`, device hangs until power-cycled | Hold the device mutex around `snd_bebob_stream_start_duplex()` in both PCM prepare callbacks |
 | [0002](patches/0002-firewire-lib-queue-two-irqs.patch) | `ETIMEDOUT` at some period/buffer sizes (e.g. 48 kHz, 512/1024 frames): queue covers only one IRQ point | Queue at least two IRQ intervals of packets |
 | [0003](patches/0003-retry-start-on-initial-discontinuity.patch) | Intermittent start failure at 96 kHz on initial CIP discontinuity | Wake waiters on stream error, fail fast, retry start up to 3×; restore period settings reset by `amdtp_domain_stop()` |
+| [0006](patches/0006-bebob-fw410-skip-initial-discontinuous-packets.patch) | ~3 % of stream starts show a CIP discontinuity 0.95–1.3 s after the start request; some land after the stream is ready and cause an XRUN | Apply `SND_BEBOB_QUIRK_INITIAL_DISCONTINUOUS_DBC` to the FW410 (it reports the BridgeCo vendor ID, so it was never matched); skip `fw410_init_skip_ms` (default 500) of tx packets instead of the generic 2 s |
 | [0005](patches/0005-firewire-lib-defer-xrun-stop-to-period-work.patch) | AB/BA deadlock: stream error during `snd_pcm_delay()` leaves the caller in D state, device busy until reboot | Do not call `snd_pcm_stop_xrun()` from the isoc work item; report XRUN via `pcm_period_work()` |
 
 0005: since 6.12 isoc contexts run in a workqueue. `snd_pcm_ops.pointer()` calls
@@ -40,6 +41,7 @@ block at `0xffc700600000` (0 idle, 1 CW, 2 CCW). The driver polls it and adjusts
 | `knob` | `true` | enable encoder polling |
 | `knob_step` | `2` | dB per poll while turning |
 | `knob_poll_ms` | `50` | poll interval |
+| `fw410_init_skip_ms` | `500` | ignore tx packets this long after the first one with events (0006) |
 
 ## Device behaviour
 
@@ -73,12 +75,12 @@ Kernel 6.12 only (`BUILD_EXCLUSIVE_KERNEL="^6\.12\."`).
 
 ```sh
 sudo apt install dkms linux-headers-$(uname -r)
-sudo cp -r . /usr/src/snd-bebob-fw410fix-1.4
-sudo dkms install snd-bebob-fw410fix/1.4
+sudo cp -r . /usr/src/snd-bebob-fw410fix-1.5
+sudo dkms install snd-bebob-fw410fix/1.5
 sudo modprobe -r snd_bebob snd_firewire_lib && sudo modprobe snd_bebob
 ```
 
-Uninstall: `sudo dkms remove snd-bebob-fw410fix/1.4 --all`. Modules are unsigned (taint
+Uninstall: `sudo dkms remove snd-bebob-fw410fix/1.5 --all`. Modules are unsigned (taint
 message; Secure Boot needs MOK signing).
 
 ## Tested
@@ -95,10 +97,9 @@ Stress tests with MPD 0.24:
 | 30 concurrent MPD clients + mixer writes over FCP, 2 min | No driver errors; 1 mid-stream discontinuity after a stream restart, recovered via 0005 |
 | 3 min each, steady playback: idle / FCP writes 10/s / 30 MPD clients | 0 discontinuities in all three |
 
-Known issue: roughly 1 in 75 stream starts shows a CIP discontinuity, some of them after the
-start check of 0003. The driver's `SND_BEBOB_QUIRK_INITIAL_DISCONTINUOUS_DBC` (skip initial tx
-cycles) is not applied to the FW410, which reports the BridgeCo vendor ID.
+250 starts without MPD (44.1/48/96/192 kHz in turn, 0.8 s each):
 
-## License
-
-GPL-2.0
+| Driver | CIP discontinuities | Retried at start | Mid-stream (XRUN) | Start cost |
+|---|---|---|---|---|
+| without 0006 | 8 | 6 | 2 | — |
+| with 0006 (500 ms) | 3 | 3 | 0 | +0.46 s |

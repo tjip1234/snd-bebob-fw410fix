@@ -160,6 +160,12 @@ check_audiophile_booted(struct fw_unit *unit)
 
 static int detect_quirks(struct snd_bebob *bebob, const struct ieee1394_device_id *entry)
 {
+	// M-Audio FireWire 410 reports the BridgeCo vendor ID. It also transfers packets with a
+	// discontinuous data block counter shortly after the first packet with events, in about
+	// 3 % of stream starts (measured: 0.95-1.3 s after the start request).
+	if (bebob->spec == &maudio_fw410_spec)
+		bebob->quirks |= SND_BEBOB_QUIRK_INITIAL_DISCONTINUOUS_DBC;
+
 	if (entry->vendor_id == VEN_MAUDIO) {
 		switch (entry->model_id) {
 		case MODEL_MAUDIO_PROFIRELIGHTBRIDGE:

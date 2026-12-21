@@ -9,6 +9,13 @@
 
 #define READY_TIMEOUT_MS	4000
 
+// Cycles to skip at the start of the tx stream for devices with initially discontinuous
+// packets. 16000 (2 s) is the long-standing value; the FW410 only needs a short window.
+static unsigned int fw410_init_skip_ms = 500;
+module_param(fw410_init_skip_ms, uint, 0644);
+MODULE_PARM_DESC(fw410_init_skip_ms,
+		 "FireWire 410: ignore incoming packets this long after the stream starts (default: 500)");
+
 /*
  * NOTE;
  * For BeBoB streams, Both of input and output CMP connection are important.
@@ -637,6 +644,8 @@ retry:
 
 		if (!(bebob->quirks & SND_BEBOB_QUIRK_INITIAL_DISCONTINUOUS_DBC))
 			tx_init_skip_cycles = 0;
+		else if (bebob->spec == &maudio_fw410_spec)
+			tx_init_skip_cycles = min(fw410_init_skip_ms, 2000u) * 8;	// 8000 cycles/s
 		else
 			tx_init_skip_cycles = 16000;
 
