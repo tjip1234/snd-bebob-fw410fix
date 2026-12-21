@@ -1,119 +1,92 @@
 # snd-bebob-fw410fix
 
-> **AI-generated.** The code changes, measurements and this document were produced by an AI
-> assistant working on real hardware, under human direction. Review the
-> patches before trusting them. Not affiliated with M-Audio or the Linux kernel project.
+> **AI-generated.** Review the patches before use. Not affiliated with M-Audio or the Linux
+> kernel project.
 
-Fixed and extended Linux ALSA drivers (`snd-bebob` + `snd-firewire-lib`) for the
-**M-Audio FireWire 410**, packaged for DKMS. Based on the `sound/firewire` tree of the Debian
-`linux-source-6.12` package, with the changes in [`patches/`](patches).
+Patched `snd-bebob` and `snd-firewire-lib` for the **M-Audio FireWire 410**, packaged for DKMS.
+Source: `sound/firewire` from Debian `linux-source-6.12`. Changes are in [`patches/`](patches).
 
-Built for a headless music player (MPD → plain ALSA, no PulseAudio/PipeWire) that must play
-reliably at 44.1–192 kHz and also record in full duplex.
+## Fixes
 
-## What it fixes
-
-| Patch | Symptom on stock 6.12 | Fix |
+| Patch | Symptom | Fix |
 |---|---|---|
-| [0001](patches/0001-bebob-serialize-prepare.patch) | Starting playback and capture at the same time (full duplex) races: `WARN_ON` in `cmp.c`, `-EISCONN`, device hangs until power-cycled | Serialize `snd_bebob_stream_start_duplex()` in both PCM prepare callbacks with the device mutex |
-| [0002](patches/0002-firewire-lib-queue-two-irqs.patch) | `ETIMEDOUT` / no sound at some period/buffer sizes, e.g. 48 kHz with `speaker-test` defaults: the packet queue holds only one IRQ point | Queue at least two IRQ intervals of packets |
-| [0003](patches/0003-retry-start-on-initial-discontinuity.patch) | Occasional failed stream start at 96 kHz when the device's first packets are discontinuous | Wake waiters on stream error, fail fast, and retry the start (up to 3×), restoring the period settings that `amdtp_domain_stop()` resets |
-| [0005](patches/0005-firewire-lib-defer-xrun-stop-to-period-work.patch) | **Deadlock**: a stream error (e.g. CIP discontinuity) while a player asks for the position (`snd_pcm_delay`) freezes the player in D state forever; the device stays busy until reboot | In the isochronous work item, do not call `snd_pcm_stop_xrun()` (needs the PCM stream lock, which the waiting user thread holds); report the XRUN through `pcm_period_work()` instead |
+| [0001](patches/0001-bebob-serialize-prepare.patch) | Simultaneous playback + capture start races: `WARN_ON` in `cmp.c`, `-EISCONN`, device hangs until power-cycled | Hold the device mutex around `snd_bebob_stream_start_duplex()` in both PCM prepare callbacks |
+| [0002](patches/0002-firewire-lib-queue-two-irqs.patch) | `ETIMEDOUT` at some period/buffer sizes (e.g. 48 kHz, 512/1024 frames): queue covers only one IRQ point | Queue at least two IRQ intervals of packets |
+| [0003](patches/0003-retry-start-on-initial-discontinuity.patch) | Intermittent start failure at 96 kHz on initial CIP discontinuity | Wake waiters on stream error, fail fast, retry start up to 3×; restore period settings reset by `amdtp_domain_stop()` |
+| [0005](patches/0005-firewire-lib-defer-xrun-stop-to-period-work.patch) | AB/BA deadlock: stream error during `snd_pcm_delay()` leaves the caller in D state, device busy until reboot | Do not call `snd_pcm_stop_xrun()` from the isoc work item; report XRUN via `pcm_period_work()` |
 
-Background on 0005: since 6.12, FireWire isochronous contexts are processed in a workqueue.
-`snd_pcm_ops.pointer()` flushes them with `fw_iso_context_flush_completions()`, which waits for
-the work item (`disable_work_sync()`) while the caller holds the PCM stream lock. If that work
-item hits a streaming error, `cancel_stream()` called `snd_pcm_stop_xrun()`, which waits for the
-same lock: AB/BA deadlock. The kernel log of the original hang is reproduced in the patch
-description.
+0005: since 6.12 isoc contexts run in a workqueue. `snd_pcm_ops.pointer()` calls
+`fw_iso_context_flush_completions()` → `disable_work_sync()` while holding the PCM stream lock;
+the work item's `cancel_stream()` → `snd_pcm_stop_xrun()` waits for that lock. Stack traces in
+the patch header.
 
-## What it adds ([0004](patches/0004-bebob-fw410-mixer-and-front-knob.patch))
+## Mixer and front-panel knob ([0004](patches/0004-bebob-fw410-mixer-and-front-knob.patch))
 
-The stock driver exposes no mixer at all for the FW410. This adds, via the device's AV/C
-feature function blocks (IDs as used by FFADO):
+ALSA controls via AV/C feature function blocks:
 
-| ALSA control | Range | Notes |
+| Control | FB | Range |
 |---|---|---|
-| `Master Playback Volume` | −127 … 0 dB | Channel 0 ("master") of the four analog output blocks; driven by the front knob |
-| `Analog Out 1/2` … `7/8 Playback Volume` | −127 … 0 dB, stereo | |
-| `S/PDIF Out Playback Volume` | −128 (mute) … 0 dB | |
-| `Headphone Playback Volume` | −48 … 0 dB | |
+| `Master Playback Volume` | 0x0a–0x0d, channel 0 | −127 … 0 dB |
+| `Analog Out 1/2` … `7/8 Playback Volume` | 0x0a–0x0d, ch 1/2 | −127 … 0 dB |
+| `S/PDIF Out Playback Volume` | 0x0e | −128 (mute) … 0 dB |
+| `Headphone Playback Volume` | 0x0f | −48 … 0 dB |
 
-**Front-panel knob.** The FW410's MASTER VOLUME knob is a free-spinning encoder the firmware
-does not act on. Its state is in the M-Audio meter block (`0xffc700600000`, byte 73:
-0 idle, 1 clockwise, 2 counter-clockwise). The driver polls it and moves `Master Playback Volume`,
-so the knob works with any application. Master is reset to 0 dB when the device attaches.
+The MASTER VOLUME encoder is not handled by the firmware. Its state is byte 73 of the meter
+block at `0xffc700600000` (0 idle, 1 CW, 2 CCW). The driver polls it and adjusts
+`Master Playback Volume`. Master is set to 0 dB on attach; other controls keep the device state.
 
-Module parameters (`snd_bebob`):
-
-| Parameter | Default | Meaning |
+| Parameter (`snd_bebob`) | Default | |
 |---|---|---|
-| `knob` | `true` | Enable knob polling |
-| `knob_step` | `2` | dB per poll while the knob turns |
-| `knob_poll_ms` | `50` | Poll interval |
+| `knob` | `true` | enable encoder polling |
+| `knob_step` | `2` | dB per poll while turning |
+| `knob_poll_ms` | `50` | poll interval |
 
-## Measured device facts
+## Device behaviour
 
-Verified with loopback recordings (device output → its own input, and → an independent 192 kHz
-recorder):
+- Volume resolution is 1 dB. Channel 0 adds to channels 1/2. MUTE is accepted but has no effect.
+- Playback layout: 44.1–96 kHz = 10 ch (1–2 S/PDIF, 3–10 analog 1–8);
+  176.4/192 kHz = 8 ch (analog 1–8). 10 ch at 192 kHz falls back to 96 kHz; 8 ch at 48 kHz
+  switches to 176.4 kHz.
+- 176.4/192 kHz is playback-only; capture data at these rates is invalid. 192 kHz verified on
+  analog out 1 (80 kHz tone reproduced).
+- Device is clock master; the host replays its packet sequence.
 
-- **Volume blocks**: 1 dB effective resolution (−0.5 dB does nothing); channel 0 stacks on top
-  of channels 1/2. The blocks accept MUTE commands but the audio is not affected, so no mute
-  switches are offered.
-- **Playback stream layout** is fixed by the device: 44.1–96 kHz = 10 channels (ch 1–2 S/PDIF,
-  ch 3–10 analog out 1–8); 176.4/192 kHz = 8 channels (analog out 1–8 only).
-  - Asking for 10 channels at 192 kHz silently gives 96 kHz.
-  - Asking for 8 channels at 48 kHz switches the device to 176.4 kHz.
-- **192 kHz is playback-only.** The capture stream at 176.4/192 kHz contains no valid audio
-  (the FW410 records at up to 96 kHz). Real 192 kHz output was confirmed on analog out 1:
-  60 kHz and 80 kHz tones come out clean. Per M-Audio's specs only outputs 1/2 and the
-  headphones are 192 kHz-capable.
-- The sample clock is the device's crystal; the host replays the device's packet timing.
+### ALSA: one PCM for all rates
 
-### ALSA config that handles every rate
-
-One `plug` with an open slave channel count picks 10 or 8 channels to match the rate (no
-resampling at any rate, verified). The ttable must work for both layouts, so stream channels
-1–6 alternate one way; this example sends **right, left** to each pair (S/PDIF is swapped at
-≤96 kHz as a result):
+With no fixed slave channel count, `plug` picks 10 or 8 channels per rate without resampling.
+Stream channels 1–4 map to S/PDIF + analog 1/2 at ≤96 kHz and to analog 1/2 + 3/4 at 192 kHz:
 
 ```
 pcm.fw410 {
     type plug
     slave { pcm "hw:F410,0"  format S32_LE }
-    ttable.1.0 1
-    ttable.0.1 1
-    ttable.1.2 1
-    ttable.0.3 1
-    ttable.1.4 1
-    ttable.0.5 1
+    ttable.0.0 1
+    ttable.1.1 1
+    ttable.0.2 1
+    ttable.1.3 1
 }
 ```
 
-## Install (DKMS)
+## Install
 
-Requires a 6.12 kernel (`BUILD_EXCLUSIVE_KERNEL="^6\.12\."`) and its headers.
+Kernel 6.12 only (`BUILD_EXCLUSIVE_KERNEL="^6\.12\."`).
 
 ```sh
 sudo apt install dkms linux-headers-$(uname -r)
 sudo cp -r . /usr/src/snd-bebob-fw410fix-1.4
 sudo dkms install snd-bebob-fw410fix/1.4
-# reload (stop anything using the device first) or reboot
 sudo modprobe -r snd_bebob snd_firewire_lib && sudo modprobe snd_bebob
 ```
 
-Remove with `sudo dkms remove snd-bebob-fw410fix/1.4 --all`.
+Uninstall: `sudo dkms remove snd-bebob-fw410fix/1.4 --all`. Modules are unsigned (taint
+message; Secure Boot needs MOK signing).
 
-The modules are out-of-tree and unsigned: the kernel logs a taint message, and Secure Boot
-setups need MOK signing.
+## Tested
 
-## Tested on
-
-Debian 13 (trixie), kernel 6.12.122, Intel i5-6400, VIA VT6315 FireWire card, FW410 firmware
-2007-05-04. Full-duplex loopback (THD+N 0.0065 % at 1 kHz, analog out 2 → in 1), 100 consecutive
-stream starts, 10 minutes of duplex streaming at 48 kHz without a glitch, MPD at
-44.1/48/88.2/96/176.4/192 kHz.
+Debian 13, 6.12.122, VIA VT6315, FW410 firmware 2007-05-04: full-duplex loopback, 100
+consecutive stream starts, 10 min duplex at 48 kHz without glitches, playback at
+44.1–192 kHz.
 
 ## License
 
-GPL-2.0, like the Linux kernel source this is derived from. See [LICENSE](LICENSE).
+GPL-2.0
