@@ -87,6 +87,18 @@ Debian 13, 6.12.122, VIA VT6315, FW410 firmware 2007-05-04: full-duplex loopback
 consecutive stream starts, 10 min duplex at 48 kHz without glitches, playback at
 44.1–192 kHz.
 
+Stress tests with MPD 0.24:
+
+| Test | Result |
+|---|---|
+| 300 random format switches (44.1/16 … 192/24), 0.2–2.5 s apart | Pass. 4 CIP discontinuities: 3 at start (retried by 0003), 1 mid-stream (XRUN via 0005, recovered). Median switch 1.1 s |
+| 30 concurrent MPD clients + mixer writes over FCP, 2 min | No driver errors; 1 mid-stream discontinuity after a stream restart, recovered via 0005 |
+| 3 min each, steady playback: idle / FCP writes 10/s / 30 MPD clients | 0 discontinuities in all three |
+
+Known issue: roughly 1 in 75 stream starts shows a CIP discontinuity, some of them after the
+start check of 0003. The driver's `SND_BEBOB_QUIRK_INITIAL_DISCONTINUOUS_DBC` (skip initial tx
+cycles) is not applied to the FW410, which reports the BridgeCo vendor ID.
+
 ## License
 
 GPL-2.0
