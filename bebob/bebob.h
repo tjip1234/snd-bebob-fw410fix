@@ -100,6 +100,11 @@ struct snd_bebob {
 	struct cmp_connection in_conn;
 	unsigned int substreams_counter;
 
+	// FW410: streams kept running after the last substream is released (see
+	// snd_bebob_stream_stop_duplex()); stopped by linger_work or reused by the next reserve.
+	bool lingering;
+	struct delayed_work linger_work;
+
 	struct snd_bebob_stream_formation
 		tx_stream_formations[SND_BEBOB_STRM_FMT_ENTRIES];
 	struct snd_bebob_stream_formation

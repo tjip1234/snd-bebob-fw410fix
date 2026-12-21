@@ -1,0 +1,128 @@
+--- bebob/bebob.h	2026-12-21 21:23:33.759000388 +0100
++++ bebob/bebob.h	2026-12-21 21:23:33.803000389 +0100
+@@ -100,6 +100,11 @@
+ 	struct cmp_connection in_conn;
+ 	unsigned int substreams_counter;
+ 
++	// FW410: streams kept running after the last substream is released (see
++	// snd_bebob_stream_stop_duplex()); stopped by linger_work or reused by the next reserve.
++	bool lingering;
++	struct delayed_work linger_work;
++
+ 	struct snd_bebob_stream_formation
+ 		tx_stream_formations[SND_BEBOB_STRM_FMT_ENTRIES];
+ 	struct snd_bebob_stream_formation
+--- bebob/bebob_stream.c	2026-12-21 21:23:33.759000388 +0100
++++ bebob/bebob_stream.c	2026-12-21 21:23:33.803000389 +0100
+@@ -16,6 +16,11 @@
+ MODULE_PARM_DESC(fw410_rate_settle_ms,
+ 		 "FireWire 410: wait after changing the sampling rate (default: 0)");
+ 
++static unsigned int fw410_linger_ms = 600000;
++module_param(fw410_linger_ms, uint, 0644);
++MODULE_PARM_DESC(fw410_linger_ms,
++		 "FireWire 410: keep streaming this long after the device is closed, so reopening at the same rate starts instantly; 0 disables (default: 600000)");
++
+ static unsigned int fw410_dbc_grace_ms = 500;
+ module_param(fw410_dbc_grace_ms, uint, 0644);
+ MODULE_PARM_DESC(fw410_dbc_grace_ms,
+@@ -494,10 +499,35 @@
+ 		cmp_connection_destroy(&bebob->in_conn);
+ }
+ 
++static void stop_and_release_duplex(struct snd_bebob *bebob)
++{
++	amdtp_domain_stop(&bebob->domain);
++	break_both_connections(bebob);
++
++	cmp_connection_release(&bebob->out_conn);
++	cmp_connection_release(&bebob->in_conn);
++}
++
++static void linger_work_func(struct work_struct *work)
++{
++	struct snd_bebob *bebob = container_of(to_delayed_work(work), struct snd_bebob,
++					       linger_work);
++
++	mutex_lock(&bebob->mutex);
++	if (bebob->lingering && bebob->substreams_counter == 0) {
++		bebob->lingering = false;
++		stop_and_release_duplex(bebob);
++	}
++	mutex_unlock(&bebob->mutex);
++}
++
+ int snd_bebob_stream_init_duplex(struct snd_bebob *bebob)
+ {
+ 	int err;
+ 
++	INIT_DELAYED_WORK(&bebob->linger_work, linger_work_func);
++	bebob->lingering = false;
++
+ 	err = init_stream(bebob, &bebob->tx_stream);
+ 	if (err < 0)
+ 		return err;
+@@ -560,6 +590,24 @@
+ 		return err;
+ 	if (rate == 0)
+ 		rate = curr_rate;
++
++	if (bebob->lingering) {
++		// Not _sync: the work takes bebob->mutex, which the caller holds. If it is already
++		// waiting for the mutex it sees lingering == false and does nothing.
++		cancel_delayed_work(&bebob->linger_work);
++		bebob->lingering = false;
++
++		if (curr_rate == rate &&
++		    frames_per_period == bebob->domain.events_per_period &&
++		    frames_per_buffer == bebob->domain.events_per_buffer &&
++		    amdtp_stream_running(&bebob->rx_stream) &&
++		    amdtp_stream_running(&bebob->tx_stream) &&
++		    !amdtp_streaming_error(&bebob->rx_stream) &&
++		    !amdtp_streaming_error(&bebob->tx_stream))
++			return 0;	// reuse the running streams as they are
++
++		stop_and_release_duplex(bebob);
++	}
+ 	if (curr_rate != rate) {
+ 		amdtp_domain_stop(&bebob->domain);
+ 		break_both_connections(bebob);
+@@ -722,11 +770,18 @@
+ void snd_bebob_stream_stop_duplex(struct snd_bebob *bebob)
+ {
+ 	if (bebob->substreams_counter == 0) {
+-		amdtp_domain_stop(&bebob->domain);
+-		break_both_connections(bebob);
+-
+-		cmp_connection_release(&bebob->out_conn);
+-		cmp_connection_release(&bebob->in_conn);
++		if (bebob->spec == &maudio_fw410_spec && fw410_linger_ms > 0 &&
++		    amdtp_stream_running(&bebob->rx_stream) &&
++		    amdtp_stream_running(&bebob->tx_stream) &&
++		    !amdtp_streaming_error(&bebob->rx_stream) &&
++		    !amdtp_streaming_error(&bebob->tx_stream)) {
++			bebob->lingering = true;
++			mod_delayed_work(system_wq, &bebob->linger_work,
++					 msecs_to_jiffies(fw410_linger_ms));
++			return;
++		}
++		bebob->lingering = false;
++		stop_and_release_duplex(bebob);
+ 	}
+ }
+ 
+@@ -736,6 +791,14 @@
+  */
+ void snd_bebob_stream_destroy_duplex(struct snd_bebob *bebob)
+ {
++	// Initialized in snd_bebob_stream_init_duplex(); probe may fail before that.
++	if (bebob->linger_work.work.func)
++		cancel_delayed_work_sync(&bebob->linger_work);
++	if (bebob->lingering) {
++		bebob->lingering = false;
++		stop_and_release_duplex(bebob);
++	}
++
+ 	amdtp_domain_destroy(&bebob->domain);
+ 
+ 	destroy_stream(bebob, &bebob->tx_stream);

@@ -810,6 +810,15 @@ static int check_cip_header(struct amdtp_stream *s, const __be32 *buf,
 		lost = dbc != ((*data_block_counter + dbc_interval) & 0xff);
 	}
 
+	if (lost && s->dbc_grace_packets > 0) {
+		dev_info_ratelimited(&s->unit->device,
+				     "Tolerate discontinuity of CIP at stream start: %02X %02X\n",
+				     *data_block_counter, dbc);
+		lost = false;
+	}
+	if (*data_blocks > 0 && s->dbc_grace_packets > 0)
+		--s->dbc_grace_packets;
+
 	if (lost) {
 		dev_err(&s->unit->device,
 			"Detect discontinuity of CIP: %02X %02X\n",

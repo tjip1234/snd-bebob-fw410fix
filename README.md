@@ -13,7 +13,10 @@ Source: `sound/firewire` from Debian `linux-source-6.12`. Changes are in [`patch
 | [0001](patches/0001-bebob-serialize-prepare.patch) | Simultaneous playback + capture start races: `WARN_ON` in `cmp.c`, `-EISCONN`, device hangs until power-cycled | Hold the device mutex around `snd_bebob_stream_start_duplex()` in both PCM prepare callbacks |
 | [0002](patches/0002-firewire-lib-queue-two-irqs.patch) | `ETIMEDOUT` at some period/buffer sizes (e.g. 48 kHz, 512/1024 frames): queue covers only one IRQ point | Queue at least two IRQ intervals of packets |
 | [0003](patches/0003-retry-start-on-initial-discontinuity.patch) | Intermittent start failure at 96 kHz on initial CIP discontinuity | Wake waiters on stream error, fail fast, retry start up to 3×; restore period settings reset by `amdtp_domain_stop()` |
-| [0006](patches/0006-bebob-fw410-skip-initial-discontinuous-packets.patch) | ~3 % of stream starts show a CIP discontinuity 0.95–1.3 s after the start request; some land after the stream is ready and cause an XRUN | Apply `SND_BEBOB_QUIRK_INITIAL_DISCONTINUOUS_DBC` to the FW410 (it reports the BridgeCo vendor ID, so it was never matched); skip `fw410_init_skip_ms` (default 500) of tx packets instead of the generic 2 s |
+| [0006](patches/0006-bebob-fw410-skip-initial-discontinuous-packets.patch) | ~3 % of stream starts show a CIP discontinuity shortly after the first packet with events; some land after the stream is ready and cause an XRUN | Apply `SND_BEBOB_QUIRK_INITIAL_DISCONTINUOUS_DBC` to the FW410 (it reports the BridgeCo vendor ID, so it was never matched). Superseded by 0008 (skip now defaults to 0) |
+| [0007](patches/0007-bebob-fw410-faster-stream-start.patch) | Every stream start re-sends SET SIGNAL FORMAT and sleeps 300 ms, even at an unchanged rate | FW410: skip the rate set when unchanged; settle time is a parameter (default 0, no failures measured) |
+| [0008](patches/0008-firewire-lib-tolerate-initial-dbc-jumps-instead-of-skipping.patch) | The 0006 skip delays every start by its length | Tolerate (resync) DBC jumps during a grace window counted from the first packet with events, instead of discarding packets |
+| [0009](patches/0009-bebob-fw410-linger-streams-after-close.patch) | Players such as MPD close the PCM on pause/stop; every resume is a full stream restart | Keep the FW410 streams running for `fw410_linger_ms` after the last close; a reopen at the same rate and period size reuses them |
 | [0005](patches/0005-firewire-lib-defer-xrun-stop-to-period-work.patch) | AB/BA deadlock: stream error during `snd_pcm_delay()` leaves the caller in D state, device busy until reboot | Do not call `snd_pcm_stop_xrun()` from the isoc work item; report XRUN via `pcm_period_work()` |
 
 0005: since 6.12 isoc contexts run in a workqueue. `snd_pcm_ops.pointer()` calls
@@ -41,7 +44,10 @@ block at `0xffc700600000` (0 idle, 1 CW, 2 CCW). The driver polls it and adjusts
 | `knob` | `true` | enable encoder polling |
 | `knob_step` | `2` | dB per poll while turning |
 | `knob_poll_ms` | `50` | poll interval |
-| `fw410_init_skip_ms` | `500` | ignore tx packets this long after the first one with events (0006) |
+| `fw410_dbc_grace_ms` | `500` | tolerate DBC jumps this long after the first packet with events (0008) |
+| `fw410_linger_ms` | `600000` | keep streaming after close; `0` disables (0009) |
+| `fw410_rate_settle_ms` | `0` | wait after a rate change (0007) |
+| `fw410_init_skip_ms` | `0` | discard tx packets after start (0006) |
 
 ## Device behaviour
 
@@ -75,12 +81,12 @@ Kernel 6.12 only (`BUILD_EXCLUSIVE_KERNEL="^6\.12\."`).
 
 ```sh
 sudo apt install dkms linux-headers-$(uname -r)
-sudo cp -r . /usr/src/snd-bebob-fw410fix-1.5
-sudo dkms install snd-bebob-fw410fix/1.5
+sudo cp -r . /usr/src/snd-bebob-fw410fix-1.8
+sudo dkms install snd-bebob-fw410fix/1.8
 sudo modprobe -r snd_bebob snd_firewire_lib && sudo modprobe snd_bebob
 ```
 
-Uninstall: `sudo dkms remove snd-bebob-fw410fix/1.5 --all`. Modules are unsigned (taint
+Uninstall: `sudo dkms remove snd-bebob-fw410fix/1.8 --all`. Modules are unsigned (taint
 message; Secure Boot needs MOK signing).
 
 ## Tested
@@ -97,9 +103,24 @@ Stress tests with MPD 0.24:
 | 30 concurrent MPD clients + mixer writes over FCP, 2 min | No driver errors; 1 mid-stream discontinuity after a stream restart, recovered via 0005 |
 | 3 min each, steady playback: idle / FCP writes 10/s / 30 MPD clients | 0 discontinuities in all three |
 
-250 starts without MPD (44.1/48/96/192 kHz in turn, 0.8 s each):
+Stream starts without MPD (`aplay`, rates rotating 44.1/48/96/192 kHz):
 
-| Driver | CIP discontinuities | Retried at start | Mid-stream (XRUN) | Start cost |
-|---|---|---|---|---|
-| without 0006 | 8 | 6 | 2 | — |
-| with 0006 (500 ms) | 3 | 3 | 0 | +0.46 s |
+| Driver | Starts | DBC errors (XRUN) | Retries | Tolerated | Start time |
+|---|---|---|---|---|---|
+| before 0006 | 250 | 2 | 6 | — | ~1.1 s |
+| 0006 (500 ms skip) | 250 | 0 | 3 | — | ~1.6 s |
+| 0007 + 0008 | 600 | 0 | 0 | 25 | ~0.57 s same rate, ~0.69 s rate change |
+
+MPD, command to sound at analog out 1/2 (device meter), driver with 0009 and MPD
+`format "*:32:*"` (16/24-bit padded to 32, so bit-depth changes do not reopen the device):
+
+| Case | Before | After |
+|---|---|---|
+| pause → resume | ~680 ms | 107 ms |
+| stop → play | ~730 ms | 140 ms |
+| song change, same rate | ~720 ms | 154 ms |
+| song change, rate change | — | 844 ms |
+
+MPD's ALSA output closes the device on pause (`always_on` does not prevent it), hence 0009.
+Note: an exact `allowed_formats` such as `44100:32:2` makes MPD fall back to the first entry
+for 16-bit sources (silent resampling); use `format "*:32:*"` instead.
