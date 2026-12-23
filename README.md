@@ -2,6 +2,9 @@
 
 > **AI-generated.** Review the patches before use. Not affiliated with M-Audio or the Linux
 > kernel project.
+>
+> This is just a personal fix for my own FireWire 410. I am not a developer and have limited
+> understanding of C and the kernel.
 
 Patched `snd-bebob` and `snd-firewire-lib` for the **M-Audio FireWire 410**, packaged for DKMS.
 For Debian 13 (trixie) and other distributions on kernel 6.12.
