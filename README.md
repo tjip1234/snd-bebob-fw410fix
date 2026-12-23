@@ -4,13 +4,19 @@
 > kernel project.
 >
 > This is just a personal fix for my own FireWire 410. I am not a developer and have limited
-> understanding of C and the kernel.
+> understanding of C and the kernel. It is published mainly as a reference for other people and
+> their AI agents to read and make their own fix from; start with [`patches/`](patches).
+>
+> **Warning:** tested only on my own setup: one FireWire 410, a VIA VT6315 card and Debian 13.
+> Don't install this if you use other FireWire audio devices: it replaces the shared
+> `snd-firewire-lib` module, and their drivers (`snd-dice`, `snd-oxfw`, `snd-motu`, ...) may stop
+> loading. Other BeBoB devices are untested.
 
 Patched `snd-bebob` and `snd-firewire-lib` for the **M-Audio FireWire 410**, packaged for DKMS.
-For Debian 13 (trixie) and other distributions on kernel 6.12.
+For Debian 13 (trixie), kernel 6.12; untested on other distributions.
 Source: `sound/firewire` from Debian `linux-source-6.12`; changes in [`patches/`](patches).
 
-## Symptoms fixed
+## Symptoms addressed
 
 | Symptom or `dmesg` message | Patch |
 |---|---|
