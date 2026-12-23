@@ -1,10 +1,22 @@
-# snd-bebob-fw410fix
+# snd-bebob-fw410fix: M-Audio FireWire 410 Linux driver fix (ALSA, DKMS)
 
 > **AI-generated.** Review the patches before use. Not affiliated with M-Audio or the Linux
 > kernel project.
 
 Patched `snd-bebob` and `snd-firewire-lib` for the **M-Audio FireWire 410**, packaged for DKMS.
+For Debian 13 (trixie) and other distributions on kernel 6.12.
 Source: `sound/firewire` from Debian `linux-source-6.12`; changes in [`patches/`](patches).
+
+## Symptoms fixed
+
+| Symptom or `dmesg` message | Patch |
+|---|---|
+| FireWire 410 hangs until power-cycled when playback and capture start together; `WARN_ON` in `cmp_connection_establish`, `-EISCONN` | 0001 |
+| No sound, PCM prepare fails with `ETIMEDOUT` ("Connection timed out"), e.g. `speaker-test` at 48 kHz | 0002 |
+| `snd_bebob fw1.0: Detect discontinuity of CIP: 10 20` | 0003, 0005 |
+| `INFO: task kworker blocked for more than 120 seconds`, `Workqueue: firewire-isoc-card0 ohci_isoc_context_work`, `snd_pcm_stop_xrun`; player stuck in D state | 0004 |
+| 1–1.6 s delay before sound on play, resume or track change | 0006 |
+| No volume controls in `alsamixer`; front-panel MASTER VOLUME knob does nothing | 0007 |
 
 ## Patches
 
