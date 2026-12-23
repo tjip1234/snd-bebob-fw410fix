@@ -125,6 +125,11 @@ buffer: no DBC errors, no MPD stalls, 0 xruns (counted via `__snd_pcm_xrun`).
 
 Kernel 6.12 only (`BUILD_EXCLUSIVE_KERNEL="^6\.12\."`).
 
+Other kernels: the patches can probably be made to work there too (untested). Have your AI agent
+port [`patches/`](patches) to the `sound/firewire` source of your kernel version, and adjust
+`BUILD_EXCLUSIVE_KERNEL` in `dkms.conf`. Don't just remove the version check: the bundled source is
+from 6.12.
+
 ```sh
 sudo apt install dkms linux-headers-$(uname -r)
 sudo cp -r . /usr/src/snd-bebob-fw410fix-2.0
